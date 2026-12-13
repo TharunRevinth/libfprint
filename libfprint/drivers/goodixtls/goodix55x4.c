@@ -63,6 +63,7 @@ struct _FpiDeviceGoodixTls55X4 {
   GSList *frames;
 
   Goodix55X4Pix empty_img[GOODIX55X4_FRAME_SIZE];
+  GSource *sleep_timeout;
 };
 
 G_DECLARE_FINAL_TYPE(FpiDeviceGoodixTls55X4, fpi_device_goodixtls55x4, FPI,
@@ -412,7 +413,7 @@ static void rotate_frame(Goodix55X4Pix frame[GOODIX55X4_FRAME_SIZE]) {
       buff[x * GOODIX55X4_WIDTH + y] = frame[x + y * GOODIX55X4_WIDTH];
     }
   }
-  memcpy(frame, buff, GOODIX55X4_FRAME_SIZE);
+  memcpy(frame, buff, GOODIX55X4_FRAME_SIZE * sizeof(Goodix55X4Pix));
 }
 static void squash_frame(Goodix55X4Pix *frame, guint8 *squashed) {
   for (int i = 0; i != GOODIX55X4_FRAME_SIZE; ++i) {
@@ -420,34 +421,34 @@ static void squash_frame(Goodix55X4Pix *frame, guint8 *squashed) {
   }
 }
 /**
- * @brief Squashes the 12 bit pixels of a raw frame into the 4 bit pixels used
- * by libfprint.
- * @details Borrowed from the elan driver. We reduce frames to
- * within the max and min.
- *
- * @param frame
- * @param squashed
+ * @brief Squashes the 12 bit pixels of a raw frame into the 8 bit pixels used
+ * by libfprint with 1%-99% percentile clipping so hot/dead pixels do not
+ * destroy ridge contrast for SIGFM matching.
  */
 static void squash_frame_linear(Goodix55X4Pix *frame, guint8 *squashed) {
-  Goodix55X4Pix min = 0xffff;
-  Goodix55X4Pix max = 0;
+  Goodix55X4Pix sorted[GOODIX55X4_FRAME_SIZE];
+  memcpy(sorted, frame, sizeof(sorted));
+  qsort(sorted, GOODIX55X4_FRAME_SIZE, sizeof(Goodix55X4Pix), goodix_cmp_short);
 
-  for (int i = 0; i != GOODIX55X4_FRAME_SIZE; ++i) {
-    const Goodix55X4Pix pix = frame[i];
-    if (pix < min) {
-      min = pix;
-    }
-    if (pix > max) {
-      max = pix;
-    }
+  const int lo_idx = GOODIX55X4_FRAME_SIZE / 100;
+  const int hi_idx = GOODIX55X4_FRAME_SIZE - 1 - lo_idx;
+  const Goodix55X4Pix min = sorted[lo_idx];
+  const Goodix55X4Pix max = sorted[hi_idx];
+
+  if (max <= min) {
+    memset(squashed, 0, GOODIX55X4_FRAME_SIZE);
+    return;
   }
 
+  const int range = max - min;
   for (int i = 0; i != GOODIX55X4_FRAME_SIZE; ++i) {
     const Goodix55X4Pix pix = frame[i];
-    if (pix - min == 0 || max - min == 0) {
+    if (pix <= min) {
       squashed[i] = 0;
+    } else if (pix >= max) {
+      squashed[i] = 0xff;
     } else {
-      squashed[i] = (pix - min) * 0xff / (max - min);
+      squashed[i] = (guint8)(((int)(pix - min) * 0xff) / range);
     }
   }
 }
@@ -714,6 +715,7 @@ static void scan_run_state(FpiSsm *ssm, FpDevice *dev) {
     break;
   case SCAN_STAGE_SWITCH_TO_FDT_DONE:
     fpi_image_device_report_finger_status(img_dev, FALSE);
+    fpi_ssm_next_state(ssm);
     break;
   }
 }
@@ -777,6 +779,8 @@ static void scan_start(FpiDeviceGoodixTls55X4 *dev) {
 }
 
 static void sleep_start(FpDevice *dev, gpointer user_data) {
+  FpiDeviceGoodixTls55X4 *self = FPI_DEVICE_GOODIXTLS55X4(dev);
+  self->sleep_timeout = NULL;
   fpi_ssm_start(fpi_ssm_new(dev, sleep_run_state, SLEEP_STAGE_NUM),
                 sleep_complete);
 }
@@ -799,7 +803,10 @@ static void dev_init(FpImageDevice *img_dev) {
 
 static void dev_deinit(FpImageDevice *img_dev) {
   FpDevice *dev = FP_DEVICE(img_dev);
+  FpiDeviceGoodixTls55X4 *self = FPI_DEVICE_GOODIXTLS55X4(img_dev);
   GError *error = NULL;
+
+  g_clear_pointer(&self->sleep_timeout, g_source_destroy);
 
   if (goodix_dev_deinit(dev, &error)) {
     fpi_image_device_close_complete(img_dev, error);
@@ -811,6 +818,9 @@ static void dev_deinit(FpImageDevice *img_dev) {
 
 static void dev_activate(FpImageDevice *img_dev) {
   FpDevice *dev = FP_DEVICE(img_dev);
+  FpiDeviceGoodixTls55X4 *self = FPI_DEVICE_GOODIXTLS55X4(img_dev);
+
+  g_clear_pointer(&self->sleep_timeout, g_source_destroy);
 
   fpi_ssm_start(fpi_ssm_new(dev, activate_run_state, ACTIVATE_NUM_STATES),
                 activate_complete);
@@ -832,7 +842,11 @@ static void dev_change_state(FpImageDevice *img_dev,
 
 static void dev_deactivate(FpImageDevice *img_dev) {
   FpDevice *dev = FP_DEVICE(img_dev);
-  fpi_device_add_timeout(dev, 250, sleep_start, NULL, NULL);
+  FpiDeviceGoodixTls55X4 *self = FPI_DEVICE_GOODIXTLS55X4(img_dev);
+
+  g_clear_pointer(&self->sleep_timeout, g_source_destroy);
+  self->sleep_timeout =
+      fpi_device_add_timeout(dev, 250, sleep_start, NULL, NULL);
 }
 
 // ---- DEV SECTION END ----
